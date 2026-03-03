@@ -143,9 +143,7 @@ extern const AP_HAL::HAL& hal;
 using namespace Linux;
 
 
-volatile uint32_t *RCInput_RPI::pcm_reg;
-volatile uint32_t *RCInput_RPI::clk_reg;
-volatile uint32_t *RCInput_RPI::dma_reg;
+volatile uint32_t *RCInput_RPI::dma_reg_mmap;
 
 Memory_table::Memory_table()
 {
@@ -272,28 +270,6 @@ uint32_t Memory_table::get_page_count() const
     return _page_count;
 }
 
-// Physical addresses of peripheral depends on Raspberry Pi's version
-void RCInput_RPI::set_physical_addresses()
-{
-    if (_version == LINUX_BOARD_TYPE::RPI_ZERO_1) {
-        // 1 & zero are the same
-        dma_base = RCIN_RPI_RPI1_DMA_BASE;
-        clk_base = RCIN_RPI_RPI1_CLK_BASE;
-        pcm_base = RCIN_RPI_RPI1_PCM_BASE;
-    } else if (_version == LINUX_BOARD_TYPE::RPI_2_3_ZERO2) {
-        // 2 & 3 are the same
-        dma_base = RCIN_RPI_RPI2_DMA_BASE;
-        clk_base = RCIN_RPI_RPI2_CLK_BASE;
-        pcm_base = RCIN_RPI_RPI2_PCM_BASE;
-    } else if (_version == LINUX_BOARD_TYPE::RPI_4) {
-        dma_base = RCIN_RPI_RPI4_DMA_BASE;
-        clk_base = RCIN_RPI_RPI4_CLK_BASE;
-        pcm_base = RCIN_RPI_RPI4_PCM_BASE;
-    } else {
-        fprintf(stderr,"Unknown Linux Board version!\n");
-        exit(-1);
-    }
-}
 
 // Map peripheral to virtual memory
 void *RCInput_RPI::map_peripheral(uint32_t base, uint32_t len)
@@ -329,7 +305,7 @@ void RCInput_RPI::init_dma_cb(dma_cb_t **cbp, uint32_t mode, uint32_t source, ui
 
 void RCInput_RPI::stop_dma()
 {
-    dma_reg[RCIN_RPI_DMA_CS | RCIN_RPI_DMA_CHANNEL << 8] = 0;
+    dma_reg_mmap[RCIN_RPI_DMA_CS | RCIN_RPI_DMA_CHANNEL << 8] = 0;
 }
 
 /* We need to be sure that the DMA is stopped upon termination */
@@ -348,7 +324,7 @@ void RCInput_RPI::init_ctrl_data()
     uint32_t cbp = 0;
     dma_cb_t *cbp_curr;
     // Set fifo addr (for delay)
-    phys_fifo_addr = ((pcm_base + 0x04) & 0x00FFFFFF) | 0x7e000000;
+    phys_fifo_addr = ((pcm_base_phys_addr + 0x04) & 0x00FFFFFF) | 0x7e000000;
 
     // Init dma control blocks.
     /* We are transferring 8 bytes of GPIO register. Every 7th iteration we are
@@ -412,42 +388,6 @@ void RCInput_RPI::init_ctrl_data()
 }
 
 
-/*Initialise PCM
-  See BCM2835 documentation:
-  http://www.raspberrypi.org/wp-content/uploads/2012/02/BCM2835-ARM-Peripherals.pdf
-  
-  See BCM2711 documentation:
-  https://datasheets.raspberrypi.org/bcm2711/bcm2711-peripherals.pdf
-*/
-void RCInput_RPI::init_PCM()
-{
-    pcm_reg[RCIN_RPI_PCM_CS_A] = 1;                                          // Disable Rx+Tx, Enable PCM block
-    hal.scheduler->delay_microseconds(100);
-    clk_reg[RCIN_RPI_PCMCLK_CNTL] = 0x5A000006;                              // Source=PLLD (500MHz)
-    hal.scheduler->delay_microseconds(100);
-    if (_version != LINUX_BOARD_TYPE::RPI_4) {
-        clk_reg[RCIN_RPI_PCMCLK_DIV] = 0x5A000000 | ((RCIN_RPI_PLL_CLK/RCIN_RPI_SAMPLE_FREQ)<<12);   // Set pcm div for BCM2835 500MHZ clock. If we need to configure DMA frequency.
-    }
-    else {
-        // RPI-4
-        clk_reg[RCIN_RPI_PCMCLK_DIV] = 0x5A000000 | ((RCIN_RPI4_PLL_CLK/RCIN_RPI_SAMPLE_FREQ)<< 12); // Set pcm div for BCM2711 700MHz clock. If we need to configure DMA frequency.
-    }
-    hal.scheduler->delay_microseconds(100);
-    clk_reg[RCIN_RPI_PCMCLK_CNTL] = 0x5A000016;                              // Source=PLLD and enable
-    hal.scheduler->delay_microseconds(100);
-    pcm_reg[RCIN_RPI_PCM_TXC_A] = 0<<31 | 1<<30 | 0<<20 | 0<<16;             // 1 channel, 8 bits
-    hal.scheduler->delay_microseconds(100);
-    pcm_reg[RCIN_RPI_PCM_MODE_A] = (10 - 1) << 10;                           //PCM mode 0b0010010000000000
-    hal.scheduler->delay_microseconds(100);
-    pcm_reg[RCIN_RPI_PCM_CS_A] |= 1<<4 | 1<<3;                               // Clear FIFOs
-    hal.scheduler->delay_microseconds(100);
-    pcm_reg[RCIN_RPI_PCM_DREQ_A] = 64<<24 | 64<<8;                           // DMA Req when one slot is free?
-    hal.scheduler->delay_microseconds(100);
-    pcm_reg[RCIN_RPI_PCM_CS_A] |= 1<<9;                                      // Enable DMA
-    hal.scheduler->delay_microseconds(100);
-    pcm_reg[RCIN_RPI_PCM_CS_A] |= 1<<2;                                      // Enable Tx
-    hal.scheduler->delay_microseconds(100);
-}
 
 
 /*Initialise DMA
@@ -456,12 +396,12 @@ void RCInput_RPI::init_PCM()
  */
 void RCInput_RPI::init_DMA()
 {
-    dma_reg[RCIN_RPI_DMA_CS | RCIN_RPI_DMA_CHANNEL << 8] = RCIN_RPI_DMA_RESET;                 //Reset DMA
+    dma_reg_mmap[RCIN_RPI_DMA_CS | RCIN_RPI_DMA_CHANNEL << 8] = RCIN_RPI_DMA_RESET;                 //Reset DMA
     hal.scheduler->delay_microseconds(100);
-    dma_reg[RCIN_RPI_DMA_CS | RCIN_RPI_DMA_CHANNEL << 8] = RCIN_RPI_DMA_INT | RCIN_RPI_DMA_END;
-    dma_reg[RCIN_RPI_DMA_CONBLK_AD | RCIN_RPI_DMA_CHANNEL << 8] = reinterpret_cast<uintptr_t>(con_blocks->get_page(con_blocks->_phys_pages, 0));//Set first control block address
-    dma_reg[RCIN_RPI_DMA_DEBUG | RCIN_RPI_DMA_CHANNEL << 8] = 7;                      // clear debug error flags
-    dma_reg[RCIN_RPI_DMA_CS | RCIN_RPI_DMA_CHANNEL << 8] = 0x10880001;                // go, mid priority, wait for outstanding writes    
+    dma_reg_mmap[RCIN_RPI_DMA_CS | RCIN_RPI_DMA_CHANNEL << 8] = RCIN_RPI_DMA_INT | RCIN_RPI_DMA_END;
+    dma_reg_mmap[RCIN_RPI_DMA_CONBLK_AD | RCIN_RPI_DMA_CHANNEL << 8] = reinterpret_cast<uintptr_t>(con_blocks->get_page(con_blocks->_phys_pages, 0));//Set first control block address
+    dma_reg_mmap[RCIN_RPI_DMA_DEBUG | RCIN_RPI_DMA_CHANNEL << 8] = 7;                      // clear debug error flags
+    dma_reg_mmap[RCIN_RPI_DMA_CS | RCIN_RPI_DMA_CHANNEL << 8] = 0x10880001;                // go, mid priority, wait for outstanding writes    
 }
 
 
@@ -513,12 +453,25 @@ void RCInput_RPI::teardown()
     stop_dma();
 }
 
+
 //Initializing necessary registers
 void RCInput_RPI::init_registers()
 {
-    dma_reg = (uint32_t *)map_peripheral(dma_base, RCIN_RPI_DMA_LEN);
-    pcm_reg = (uint32_t *)map_peripheral(pcm_base, RCIN_RPI_PCM_LEN);
-    clk_reg = (uint32_t *)map_peripheral(clk_base, RCIN_RPI_CLK_LEN);
+     if (_version == LINUX_BOARD_TYPE::RPI_ZERO_1) {
+        // 1 & zero are the same
+        dma_reg_mmap = (uint32_t *)map_peripheral(RCIN_RPI_RPI1_DMA_BASE, RCIN_RPI_DMA_LEN);
+        pcm_base_phys_addr = RCIN_RPI_RPI1_PCM_BASE;
+    } else if (_version == LINUX_BOARD_TYPE::RPI_2_3_ZERO2) {
+        // 2 & 3 are the same
+        dma_reg_mmap = (uint32_t *)map_peripheral(RCIN_RPI_RPI2_DMA_BASE, RCIN_RPI_DMA_LEN);
+        pcm_base_phys_addr = RCIN_RPI_RPI2_PCM_BASE;
+    } else if (_version == LINUX_BOARD_TYPE::RPI_4) {
+        dma_reg_mmap = (uint32_t *)map_peripheral(RCIN_RPI_RPI4_DMA_BASE, RCIN_RPI_DMA_LEN);
+        pcm_base_phys_addr = RCIN_RPI_RPI4_PCM_BASE;
+    } else {
+        fprintf(stderr,"Unknown Linux Board version!\n");
+        exit(-1);
+    }
 }
 
 void RCInput_RPI::init()
@@ -531,7 +484,6 @@ void RCInput_RPI::init()
     _version = UtilRPI::from(hal.util)->detect_linux_board_type();
 #endif
 
-    set_physical_addresses();
     // Init memory for buffer and for DMA control blocks.
     // See comments in "init_ctrl_data()" to understand values "2" and "15"
     circle_buffer = NEW_NOTHROW Memory_table(RCIN_RPI_BUFFER_LENGTH * 2, _version);
@@ -547,9 +499,13 @@ void RCInput_RPI::init()
 
     // Configuration
     set_sigaction();
+
+    UtilRPI::from(hal.util)->PCM_distx();
     init_ctrl_data();
-    init_PCM();
+    //init_PCM();
+    UtilRPI::from(hal.util)->reinit_PCM();
     init_DMA();
+    UtilRPI::from(hal.util)->PCM_entx();
 
     // Wait a bit to let DMA fill queues and come to stable sampling
     hal.scheduler->delay(300);
@@ -582,13 +538,15 @@ void RCInput_RPI::_timer_tick()
     }
 
     // Now we are getting address in which DMAC is writing at current moment
-    dma_cb_t *ad = (dma_cb_t *)con_blocks->get_virt_addr(dma_reg[RCIN_RPI_DMA_CONBLK_AD | RCIN_RPI_DMA_CHANNEL << 8]);
+    dma_cb_t *ad = (dma_cb_t *)con_blocks->get_virt_addr(dma_reg_mmap[RCIN_RPI_DMA_CONBLK_AD | RCIN_RPI_DMA_CHANNEL << 8]);
 
     if (!ad) {
         debug("DMA sampling stopped, restarting...\n");
+        UtilRPI::from(hal.util)->PCM_distx();
         init_ctrl_data();
-        init_PCM();
+        UtilRPI::from(hal.util)->reinit_PCM();
         init_DMA();
+        UtilRPI::from(hal.util)->PCM_entx();
         return;
     }
 

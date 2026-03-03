@@ -93,14 +93,10 @@ public:
 private:
 
     //Physical adresses of peripherals. Are different on different Raspberries.
-    uint32_t dma_base;
-    uint32_t clk_base;
-    uint32_t pcm_base;
+    uint32_t pcm_base_phys_addr;
 
     //registers
-    static volatile uint32_t *pcm_reg;
-    static volatile uint32_t *clk_reg;
-    static volatile uint32_t *dma_reg;
+    static volatile uint32_t *dma_reg_mmap;
 
     Memory_table *circle_buffer;
     Memory_table *con_blocks;
@@ -147,7 +143,6 @@ private:
     static void stop_dma();
     static void termination_handler(int signum);
     void set_sigaction();
-    void set_physical_addresses();
     void teardown() override;
 };
 
